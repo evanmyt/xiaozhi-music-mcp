@@ -17,7 +17,7 @@ from functools import partial
 from typing import Dict, Any, List
 
 import aiohttp
-import websockets
+from aiohttp import web
 
 # ── 日志 ───────────────────────────────────────────────────────────────
 logging.basicConfig(level=logging.INFO)
@@ -214,9 +214,9 @@ class MCPWebSocketServer:
                     "error": {"code": -32601,
                               "message": f"未知方法: {method}"}
                 }
-            await websocket.send(json.dumps(response, ensure_ascii=False))
+            await websocket.send_str(json.dumps(response, ensure_ascii=False))
         except json.JSONDecodeError:
-            await websocket.send(json.dumps({
+            await websocket.send_str(json.dumps({
                 "jsonrpc": "2.0", "id": None,
                 "error": {"code": -32700, "message": "JSON解析错误"}
             }))
@@ -422,19 +422,52 @@ async def previous_song_handler(args: Dict[str, Any]) -> str:
     return _switch_song(-1)
 
 
-# ── WebSocket 连接 ─────────────────────────────────────────────────────
-async def handle_client(websocket):
-    logger.info(f"新连接: {websocket.remote_address}")
+# ── HTTP + WebSocket 服务器（aiohttp）────────────────────────────────
+
+
+async def health_check(request):
+    """Railway 健康检查端点"""
+    return web.Response(text="OK", status=200)
+
+
+async def ws_handler(request):
+    """WebSocket 连接处理"""
+    ws = web.WebSocketResponse()
+    await ws.prepare(request)
+    logger.info(f"新WebSocket连接: {request.remote}")
     try:
-        async for message in websocket:
-            await server.handle_message(websocket, message)
-    except websockets.exceptions.ConnectionClosed:
-        logger.info(f"断开: {websocket.remote_address}")
+        async for msg in ws:
+            if msg.type == web.WSMsgType.TEXT:
+                await server.handle_message(ws, msg.data)
+            elif msg.type == web.WSMsgType.ERROR:
+                logger.error(f"WebSocket error: {ws.exception()}")
     except Exception as e:
-        logger.error(f"客户端错误: {e}")
+        logger.error(f"连接错误: {e}")
+    finally:
+        logger.info(f"连接断开: {request.remote}")
+    return ws
 
 
-# ── 注册工具 ───────────────────────────────────────────────────────────
+async def main():
+    logger.info("启动音乐MCP WebSocket服务器 (网易云 v2.1)...")
+    _register_tools()
+
+    app = web.Application()
+    app.router.add_get('/', health_check)
+    app.router.add_get('/ws', ws_handler)
+
+    host = os.getenv('HOST', '0.0.0.0')
+    port = int(os.getenv('PORT', 8765))
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, host, port)
+    await site.start()
+    logger.info(f"Server: http://{host}:{port} (health), ws://{host}:{port}/ws (MCP)")
+    await asyncio.Future()
+
+
+# ── 服务器实例 + 注册工具 ────────────────────────────────────────────
 server = MCPWebSocketServer()
 
 
@@ -509,18 +542,6 @@ def _register_tools():
                     {"type": "object", "properties": {}}, next_song_handler)
     server.add_tool("previous_song", "上一首歌",
                     {"type": "object", "properties": {}}, previous_song_handler)
-
-
-async def main():
-    logger.info("启动音乐MCP WebSocket服务器 (网易云 v2.1)...")
-    _register_tools()
-
-    host = os.getenv('HOST', '0.0.0.0')
-    port = int(os.getenv('PORT', 8765))
-    srv = websockets.serve(handle_client, host, port)
-    logger.info(f"WebSocket: ws://{host}:{port}")
-    await srv
-    await asyncio.Future()
 
 
 if __name__ == "__main__":
