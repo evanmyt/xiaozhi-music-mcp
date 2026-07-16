@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-免费音乐MCP服务器 (增强版 v2.0)
-适用于小智AI音响的音乐控制服务
+免费音乐MCP服务器 (网易云增强版 v2.1)
+适用于小智AI音响的音乐控制服务 - stdio 传输
 
-基于 YouTube yt-dlp 搜索，返回真实可播放的 m4a 音频流 URL。
-LLM 拿到 URL 后调用设备上的 self.music.play_url 播放。
+使用网易云音乐免费 API（cloudsearch + song/url）。
 """
 
 import asyncio
@@ -15,64 +14,65 @@ import logging
 from functools import partial
 from typing import Any, Dict, List
 
-import yt_dlp
+import aiohttp
+import requests
 
 # ── 日志 ───────────────────────────────────────────────────────────────
 logging.basicConfig(level=logging.INFO, stream=sys.stderr)
 logger = logging.getLogger("music-mcp")
 
-
-# ── YouTube 搜索 ───────────────────────────────────────────────────────
-def _search_youtube_audio(query: str, max_results: int = 5) -> List[Dict[str, Any]]:
-    """搜索 YouTube 并返回 m4a 音频流信息列表。"""
-    import os as _os
-    for k in ['https_proxy', 'http_proxy', 'HTTPS_PROXY', 'HTTP_PROXY']:
-        _os.environ.pop(k, None)
-
-    ydl_opts = {
-        'quiet': True,
-        'no_warnings': True,
-        'format': 'bestaudio[ext=m4a]',
-        'default_search': f'ytsearch{max_results}',
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(
-            f'ytsearch{max_results}:{query}', download=False)
-        results = []
-        for entry in info.get('entries', []):
-            if entry is None:
-                continue
-            title = entry.get('title', '未知歌曲')
-            artist = entry.get('uploader', '未知歌手') or '未知歌手'
-            duration = entry.get('duration', 0)
-            webpage_url = entry.get('webpage_url', '')
-
-            formats = entry.get('formats', [])
-            audio_formats = [f for f in formats
-                             if f.get('vcodec') == 'none'
-                             and f.get('acodec') != 'none'
-                             and f.get('ext') == 'm4a']
-            if not audio_formats:
-                continue
-            audio_formats.sort(
-                key=lambda f: f.get('abr', 0) or 0, reverse=True)
-            best = audio_formats[0]
-
-            results.append({
-                'id': f'yt_{len(results) + 1}',
-                'name': title,
-                'artist': artist,
-                'album': '',
-                'duration': duration,
-                'audio_url': best['url'],
-                'audio_format': 'm4a',
-                'audio_bitrate_kbps': round(best.get('abr', 0), 0),
-                'webpage_url': webpage_url,
-            })
-        return results
+NETEASE_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+    'Referer': 'http://music.163.com/',
+}
 
 
-# ── MCP 服务器实现 ─────────────────────────────────────────────────────
+def _search_netease(query: str, max_results: int = 5) -> List[Dict[str, Any]]:
+    """搜索网易云音乐，返回歌曲列表（含播放 URL）。"""
+    search_url = "http://music.163.com/api/cloudsearch/pc"
+    try:
+        r = requests.post(search_url,
+                          data={"s": query, "type": 1, "offset": 0,
+                                "limit": max(10, max_results * 2)},
+                          headers=NETEASE_HEADERS, timeout=10)
+        data = r.json()
+    except Exception:
+        return []
+    if data.get('code') != 200:
+        return []
+    songs = data.get('result', {}).get('songs', [])
+    results = []
+    for entry in songs:
+        sid = entry['id']
+        name = entry['name']
+        artists = '/'.join(a['name'] for a in entry.get('ar', []))
+        album = entry.get('al', {}).get('name', '')
+        duration = entry.get('dt', 0) // 1000
+        url_url = "http://music.163.com/api/song/enhance/player/url"
+        try:
+            r2 = requests.post(url_url,
+                               data={"id": str(sid), "ids": f"[{sid}]",
+                                     "br": 128000},
+                               headers=NETEASE_HEADERS, timeout=5)
+            url_data = r2.json()
+        except Exception:
+            continue
+        song_info = url_data.get('data', [{}])[0]
+        audio_url = ''
+        if song_info.get('code') == 200 and song_info.get('url'):
+            audio_url = song_info['url']
+        results.append({
+            'id': str(sid), 'name': name, 'artist': artists,
+            'album': album, 'duration': duration,
+            'audio_url': audio_url, 'audio_format': 'mp3',
+            'audio_bitrate_kbps': 128,
+        })
+        if len(results) >= max_results:
+            break
+    return results
+
+
+# ── MCP 服务器 ─────────────────────────────────────────────────────────
 class MCPServer:
     def __init__(self, name: str):
         self.name = name
@@ -81,31 +81,22 @@ class MCPServer:
 
     def add_tool(self, name: str, description: str, schema: dict, handler):
         self.tools.append({
-            'name': name,
-            'description': description,
-            'schema': schema,
-            'handler': handler
+            'name': name, 'description': description,
+            'schema': schema, 'handler': handler
         })
 
     def add_resource(self, uri: str, name: str, description: str):
-        self.resources.append({
-            'uri': uri,
-            'name': name,
-            'description': description
-        })
+        self.resources.append({'uri': uri, 'name': name,
+                               'description': description})
 
     async def handle_request(self, request: dict) -> dict:
         method = request.get('method')
         params = request.get('params', {})
-
         if method == 'tools/list':
-            return {
-                'tools': [{
-                    'name': t['name'],
-                    'description': t['description'],
-                    'inputSchema': t['schema']
-                } for t in self.tools]
-            }
+            return {'tools': [{
+                'name': t['name'], 'description': t['description'],
+                'inputSchema': t['schema']
+            } for t in self.tools]}
         elif method == 'tools/call':
             tool_name = params.get('name')
             arguments = params.get('arguments', {})
@@ -114,10 +105,8 @@ class MCPServer:
                     try:
                         result = await tool['handler'](arguments)
                     except Exception as e:
-                        logger.exception(f"Tool {tool_name} error")
                         return {'content': [{
-                            'type': 'text',
-                            'text': f'工具执行出错: {e}'
+                            'type': 'text', 'text': f'工具出错: {e}'
                         }]}
                     return {'content': [{'type': 'text', 'text': result}]}
             return {'error': f'Unknown tool: {tool_name}'}
@@ -138,315 +127,208 @@ class MCPServer:
                 print(json.dumps(response, ensure_ascii=False))
                 sys.stdout.flush()
             except Exception as e:
-                error_response = {'error': str(e)}
-                print(json.dumps(error_response, ensure_ascii=False))
+                print(json.dumps({'error': str(e)}, ensure_ascii=False))
                 sys.stdout.flush()
 
 
 # ── 全局状态 ───────────────────────────────────────────────────────────
 server = MCPServer("music-mcp-server")
-
 playback_state = {
-    "current_song": None,
-    "playlist": [],
-    "is_playing": False,
-    "volume": 50,
-    "position": 0,
+    "current_song": None, "playlist": [],
+    "is_playing": False, "volume": 50, "position": 0,
 }
-
-server.add_resource("music://playlist", "当前播放列表",
-                     "显示当前的音乐播放列表")
-server.add_resource("music://current", "当前播放",
-                     "显示当前正在播放的歌曲信息")
+server.add_resource("music://playlist", "当前播放列表", "...")
+server.add_resource("music://current", "当前播放", "...")
 
 
-# ── 工具处理函数 ───────────────────────────────────────────────────────
-async def search_music_handler(arguments: Dict[str, Any]) -> str:
-    query = arguments["query"]
-    limit = arguments.get("limit", 5)
-    max_results = min(limit, 10)
+# ── 工具 ───────────────────────────────────────────────────────────────
+def _song_str(song, idx=None):
+    m, s = divmod(song['duration'], 60)
+    pfx = f"{idx}. " if idx else ""
+    lines = [f"{pfx}{song['name']} — {song['artist']}"]
+    lines.append(f"   时长: {m}:{s:02d} | ID: {song['id']}")
+    if song['audio_url']:
+        lines.append(f"   ✅ 可播放 MP3 {song['audio_bitrate_kbps']}kbps")
+        lines.append(f"   URL: {song['audio_url'][:100]}...")
+    else:
+        lines.append(f"   ⚠️ 版权限制，暂无免费流")
+    return "\n".join(lines)
 
+
+async def search_music_handler(a):
+    q, lim = a["query"], a.get("limit", 5)
     loop = asyncio.get_event_loop()
     results = await loop.run_in_executor(
-        None, partial(_search_youtube_audio, query, max_results))
-
+        None, partial(_search_netease, q, min(lim, 10)))
     if not results:
-        return f'未找到「{query}」的相关结果，请尝试其他关键词。'
-
-    response = f"搜索 '{query}' 的结果：\n\n"
-    for i, song in enumerate(results, 1):
-        mins = song['duration'] // 60
-        secs = song['duration'] % 60
-        response += f"{i}. {song['name']} — {song['artist']}\n"
-        response += f"   时长: {mins}:{secs:02d}\n"
-        response += f"   ID: {song['id']}\n"
-        response += (
-            f"   音频URL: {song['audio_url'][:100]}...\n"
-            f"   格式: {song['audio_format']} "
-            f"({song['audio_bitrate_kbps']}kbps)\n\n"
-        )
-    response += "请用 self.music.play_url 工具播放选中的歌曲。"
-    return response
+        return f'未找到「{q}」的结果'
+    resp = f"搜索 '{q}'（网易云音乐）：\n\n"
+    for i, s in enumerate(results, 1):
+        resp += _song_str(s, i) + "\n\n"
+    playable = [s for s in results if s['audio_url']]
+    resp += (f"{len(playable)}/{len(results)} 首可播放。"
+             if playable else "均受版权保护。试试「轻音乐」「钢琴曲」。")
+    return resp
 
 
-async def music_play_handler(arguments: Dict[str, Any]) -> str:
-    song = arguments["song"]
+async def music_play_handler(a):
+    song = a["song"]
     loop = asyncio.get_event_loop()
     results = await loop.run_in_executor(
-        None, partial(_search_youtube_audio, song, 3))
-
+        None, partial(_search_netease, song, 5))
     if not results:
-        return f'未找到歌曲「{song}」的相关结果'
-
-    best = results[0]
-    mins = best['duration'] // 60
-    secs = best['duration'] % 60
-
+        return f'未找到「{song}」'
+    playable = [s for s in results if s['audio_url']]
+    best = playable[0] if playable else results[0]
+    if not best['audio_url']:
+        return (f"找到: {best['name']} — {best['artist']}\n"
+                f"⚠️ 版权限制，无免费流。")
     playback_state["current_song"] = {
-        "id": best['id'],
-        "name": best['name'],
-        "artist": best['artist'],
-        "audio_url": best['audio_url'],
+        "id": best['id'], "name": best['name'],
+        "artist": best['artist'], "audio_url": best['audio_url'],
     }
     playback_state["is_playing"] = True
-    playback_state["position"] = 0
-
-    return (
-        f"找到歌曲: {best['name']} — {best['artist']}\n"
-        f"时长: {mins}:{secs:02d}\n"
-        f"格式: {best['audio_format']} ({best['audio_bitrate_kbps']}kbps)\n\n"
-        f"请立即用 self.music.play_url 工具播放：\n"
-        f"  url={best['audio_url']}\n"
-        f"  title={best['name']}\n"
-        f"  artist={best['artist']}"
-    )
+    m, s = divmod(best['duration'], 60)
+    return (f"找到: {best['name']} — {best['artist']}\n"
+            f"时长: {m}:{s:02d} | MP3\n\n"
+            f"请用 self.music.play_url 播放：\n"
+            f"  url={best['audio_url']}\n"
+            f"  title={best['name']}\n"
+            f"  artist={best['artist']}")
 
 
-async def play_music_handler(arguments: Dict[str, Any]) -> str:
-    song_id = arguments["song_id"]
-    song_name = arguments.get("song_name", "未知歌曲")
-    artist = arguments.get("artist", "未知歌手")
-    audio_url = arguments.get("audio_url", "")
-
+async def play_music_handler(a):
     playback_state["current_song"] = {
-        "id": song_id,
-        "name": song_name,
-        "artist": artist,
-        "audio_url": audio_url,
+        "id": a["song_id"], "name": a.get("song_name", "?"),
+        "artist": a.get("artist", "?"), "audio_url": a.get("audio_url", ""),
     }
     playback_state["is_playing"] = True
-    playback_state["position"] = 0
-
-    if audio_url:
-        return (
-            f"正在播放: {song_name} - {artist}\n"
-            f"请用 self.music.play_url 播放: url={audio_url}"
-        )
-    return f"正在播放: {song_name} - {artist}"
+    au = a.get("audio_url", "")
+    return (f"播放: {a.get('song_name', '?')} - {a.get('artist', '?')}\n"
+            f"请用 self.music.play_url: url={au}" if au
+            else f"播放: {a.get('song_name', '?')}")
 
 
-async def pause_music_handler(arguments: Dict[str, Any]) -> str:
+async def pause_music_handler(_):
     playback_state["is_playing"] = False
-    return "音乐已暂停"
+    return "已暂停"
 
 
-async def resume_music_handler(arguments: Dict[str, Any]) -> str:
+async def resume_music_handler(_):
     playback_state["is_playing"] = True
-    current = playback_state["current_song"]
-    if current and current.get("audio_url"):
-        return (
-            f"继续播放: {current['name']} - {current['artist']}\n"
-            f"请用 self.music.play_url 播放: url={current['audio_url']}"
-        )
-    if current:
-        return f"继续播放: {current['name']} - {current['artist']}"
-    return "没有可继续播放的歌曲"
+    c = playback_state["current_song"]
+    if c and c.get("audio_url"):
+        return f"继续: {c['name']} | url={c['audio_url']}"
+    return f"继续: {c['name']}" if c else "无可播放歌曲"
 
 
-async def stop_music_handler(arguments: Dict[str, Any]) -> str:
-    playback_state["is_playing"] = False
-    playback_state["current_song"] = None
-    playback_state["position"] = 0
-    return "音乐已停止"
+async def stop_music_handler(_):
+    playback_state.update(is_playing=False, current_song=None, position=0)
+    return "已停止"
 
 
-async def set_volume_handler(arguments: Dict[str, Any]) -> str:
-    volume = arguments["volume"]
-    playback_state["volume"] = volume
-    return f"音量已设置为: {volume}%"
+async def set_volume_handler(a):
+    playback_state["volume"] = a["volume"]
+    return f"音量: {a['volume']}%"
 
 
-async def add_to_playlist_handler(arguments: Dict[str, Any]) -> str:
-    song_id = arguments["song_id"]
-    song_name = arguments.get("song_name", "未知歌曲")
-    artist = arguments.get("artist", "未知歌手")
-    audio_url = arguments.get("audio_url", "")
-
-    song = {
-        "id": song_id,
-        "name": song_name,
-        "artist": artist,
-        "audio_url": audio_url,
-    }
-    playback_state["playlist"].append(song)
-    return f"已添加到播放列表: {song_name} - {artist}"
+async def add_to_playlist_handler(a):
+    playback_state["playlist"].append({
+        "id": a["song_id"], "name": a.get("song_name", "?"),
+        "artist": a.get("artist", "?"), "audio_url": a.get("audio_url", ""),
+    })
+    return f"已添加: {a.get('song_name', '?')}"
 
 
-async def get_playlist_handler(arguments: Dict[str, Any]) -> str:
-    playlist = playback_state["playlist"]
-    if not playlist:
-        return "播放列表为空"
-    response = "当前播放列表:\n\n"
-    for i, song in enumerate(playlist, 1):
-        response += f"{i}. {song['name']} - {song['artist']}\n"
-    return response
+async def get_playlist_handler(_):
+    pl = playback_state["playlist"]
+    return "播放列表为空" if not pl else "播放列表:\n" + "\n".join(
+        f"{i}. {s['name']} - {s['artist']}" for i, s in enumerate(pl, 1))
 
 
-async def clear_playlist_handler(arguments: Dict[str, Any]) -> str:
+async def clear_playlist_handler(_):
     playback_state["playlist"] = []
-    return "播放列表已清空"
+    return "已清空"
 
 
-async def next_song_handler(arguments: Dict[str, Any]) -> str:
-    playlist = playback_state["playlist"]
-    current = playback_state["current_song"]
-    if not playlist:
-        return "播放列表为空，无法切换到下一首"
-
-    if current:
+def _switch(d):
+    pl, cur = playback_state["playlist"], playback_state["current_song"]
+    lb = "下一首" if d == 1 else "上一首"
+    if not pl:
+        return f"列表为空"
+    if cur:
         try:
-            current_index = next(
-                i for i, song in enumerate(playlist)
-                if song["id"] == current["id"])
-            next_index = (current_index + 1) % len(playlist)
+            i = next(i for i, s in enumerate(pl) if s["id"] == cur["id"])
+            ni = (i + d) % len(pl)
         except StopIteration:
-            next_index = 0
+            ni = (len(pl) - 1) if d == -1 else 0
     else:
-        next_index = 0
-
-    nxt = playlist[next_index]
-    playback_state["current_song"] = nxt
-    playback_state["is_playing"] = True
-
-    if nxt.get("audio_url"):
-        return (
-            f"下一首: {nxt['name']} - {nxt['artist']}\n"
-            f"请用 self.music.play_url 播放: url={nxt['audio_url']}"
-        )
-    return f"下一首: {nxt['name']} - {nxt['artist']}"
+        ni = (len(pl) - 1) if d == -1 else 0
+    sg = pl[ni]
+    playback_state.update(current_song=sg, is_playing=True)
+    return (f"{lb}: {sg['name']} - {sg['artist']}\n"
+            f"url={sg['audio_url']}" if sg.get("audio_url")
+            else f"{lb}: {sg['name']} - {sg['artist']}")
 
 
-async def previous_song_handler(arguments: Dict[str, Any]) -> str:
-    playlist = playback_state["playlist"]
-    current = playback_state["current_song"]
-    if not playlist:
-        return "播放列表为空，无法切换到上一首"
-
-    if current:
-        try:
-            current_index = next(
-                i for i, song in enumerate(playlist)
-                if song["id"] == current["id"])
-            prev_index = (current_index - 1) % len(playlist)
-        except StopIteration:
-            prev_index = len(playlist) - 1
-    else:
-        prev_index = len(playlist) - 1
-
-    prev = playlist[prev_index]
-    playback_state["current_song"] = prev
-    playback_state["is_playing"] = True
-
-    if prev.get("audio_url"):
-        return (
-            f"上一首: {prev['name']} - {prev['artist']}\n"
-            f"请用 self.music.play_url 播放: url={prev['audio_url']}"
-        )
-    return f"上一首: {prev['name']} - {prev['artist']}"
+async def next_song_handler(_): return _switch(1)
+async def previous_song_handler(_): return _switch(-1)
 
 
 async def main():
-    logger.info("启动免费音乐MCP服务器 (YouTube 增强版 v2.0)...")
+    logger.info("启动音乐MCP (网易云 v2.1)...")
 
-    server.add_tool("music_play", "搜索并播放音乐（一步到位，返回音频URL）", {
+    server.add_tool("music_play", "搜索并播放", {
         "type": "object",
         "properties": {
-            "song": {
-                "type": "string",
-                "description": "歌曲名或歌手名，例如 '周杰伦 晴天'"
-            }
-        },
-        "required": ["song"]
+            "song": {"type": "string",
+                     "description": "歌曲名/歌手/风格"}
+        }, "required": ["song"]
     }, music_play_handler)
 
-    server.add_tool("search_music", "搜索音乐，返回结果列表（含音频URL）", {
+    server.add_tool("search_music", "搜索音乐（网易云）", {
         "type": "object",
         "properties": {
-            "query": {"type": "string", "description": "搜索关键词"},
-            "limit": {"type": "integer", "description": "返回结果数量",
-                      "default": 5}
-        },
-        "required": ["query"]
+            "query": {"type": "string"},
+            "limit": {"type": "integer", "default": 5}
+        }, "required": ["query"]
     }, search_music_handler)
 
-    server.add_tool("play_music", "播放指定歌曲", {
+    server.add_tool("play_music", "播放", {
         "type": "object",
         "properties": {
-            "song_id": {"type": "string", "description": "歌曲ID"},
-            "song_name": {"type": "string", "description": "歌曲名称"},
-            "artist": {"type": "string", "description": "歌手名称"},
-            "audio_url": {"type": "string", "description": "音频播放URL"}
-        },
-        "required": ["song_id"]
+            "song_id": {"type": "string"}, "song_name": {"type": "string"},
+            "artist": {"type": "string"}, "audio_url": {"type": "string"}
+        }, "required": ["song_id"]
     }, play_music_handler)
 
-    server.add_tool("pause_music", "暂停音乐", {
-        "type": "object", "properties": {}
-    }, pause_music_handler)
-
-    server.add_tool("resume_music", "继续播放音乐", {
-        "type": "object", "properties": {}
-    }, resume_music_handler)
-
-    server.add_tool("stop_music", "停止音乐", {
-        "type": "object", "properties": {}
-    }, stop_music_handler)
-
-    server.add_tool("set_volume", "设置音量", {
+    server.add_tool("pause_music", "暂停",
+                    {"type": "object", "properties": {}}, pause_music_handler)
+    server.add_tool("resume_music", "继续",
+                    {"type": "object", "properties": {}}, resume_music_handler)
+    server.add_tool("stop_music", "停止",
+                    {"type": "object", "properties": {}}, stop_music_handler)
+    server.add_tool("set_volume", "音量", {
         "type": "object",
-        "properties": {
-            "volume": {"type": "integer", "description": "音量百分比 (0-100)",
-                       "minimum": 0, "maximum": 100}
-        },
+        "properties": {"volume": {"type": "integer", "minimum": 0,
+                                   "maximum": 100}},
         "required": ["volume"]
     }, set_volume_handler)
-
-    server.add_tool("add_to_playlist", "添加到播放列表", {
+    server.add_tool("add_to_playlist", "加列表", {
         "type": "object",
         "properties": {
-            "song_id": {"type": "string", "description": "歌曲ID"},
-            "song_name": {"type": "string", "description": "歌曲名称"},
-            "artist": {"type": "string", "description": "歌手名称"},
-            "audio_url": {"type": "string", "description": "音频播放URL"}
-        },
-        "required": ["song_id"]
+            "song_id": {"type": "string"}, "song_name": {"type": "string"},
+            "artist": {"type": "string"}, "audio_url": {"type": "string"}
+        }, "required": ["song_id"]
     }, add_to_playlist_handler)
-
-    server.add_tool("get_playlist", "获取播放列表", {
-        "type": "object", "properties": {}
-    }, get_playlist_handler)
-
-    server.add_tool("clear_playlist", "清空播放列表", {
-        "type": "object", "properties": {}
-    }, clear_playlist_handler)
-
-    server.add_tool("next_song", "下一首歌", {
-        "type": "object", "properties": {}
-    }, next_song_handler)
-
-    server.add_tool("previous_song", "上一首歌", {
-        "type": "object", "properties": {}
-    }, previous_song_handler)
+    server.add_tool("get_playlist", "查看列表",
+                    {"type": "object", "properties": {}}, get_playlist_handler)
+    server.add_tool("clear_playlist", "清空列表",
+                    {"type": "object", "properties": {}}, clear_playlist_handler)
+    server.add_tool("next_song", "下一首",
+                    {"type": "object", "properties": {}}, next_song_handler)
+    server.add_tool("previous_song", "上一首",
+                    {"type": "object", "properties": {}}, previous_song_handler)
 
     await server.run_stdio()
 

@@ -1,3 +1,4 @@
-# 音乐MCP服务器依赖包 (YouTube 增强版)
+# 音乐MCP服务器依赖包 (网易云音乐版)
+aiohttp>=3.9.0
+requests>=2.28.0
 websockets>=11.0.0
-yt-dlp>=2024.0.0
